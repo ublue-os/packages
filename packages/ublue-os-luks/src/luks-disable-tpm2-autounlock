@@ -51,6 +51,14 @@ if [[ ! -L "$CRYPT_DISK" ]]; then
   exit 1
 fi
 
+LUKS_JSON=$(cryptsetup luksDump --dump-json-metadata "$CRYPT_DISK")
+TPM2_TOKEN_COUNT=$(jq -r '
+  (.tokens // {})
+  | to_entries
+  | map(select(.value.type == "systemd-tpm2"))
+  | length
+' <<< "$LUKS_JSON")
+
 ## Restore the crypttab
 cp -a /etc/crypttab /etc/crypttab.working-before-disable-tpm2
 if [ -f /etc/crypttab.known-good ]; then
@@ -59,7 +67,7 @@ if [ -f /etc/crypttab.known-good ]; then
 fi
 
 ## Wipe luks slot
-if cryptsetup luksDump "$CRYPT_DISK" | grep systemd-tpm2 > /dev/null; then
+if (( TPM2_TOKEN_COUNT > 0 )); then
   echo "Wiping systemd-tpm2 from LUKS on $CRYPT_DISK"
   systemd-cryptenroll --wipe-slot=tpm2 "$CRYPT_DISK"
 else
