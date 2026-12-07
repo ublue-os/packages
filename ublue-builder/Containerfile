@@ -1,4 +1,4 @@
-FROM registry.fedoraproject.org/fedora:latest@sha256:d43052516a129d5623a3d294272a4af345b33fa6668d28e59be16eefde1bed5c
+FROM registry.fedoraproject.org/fedora:latest@sha256:d4a54bde257be1157916009e442b6c5152510a6edceabb921852b997e9af5d16
 
 COPY mock-wrapper /usr/bin
 
