@@ -3,14 +3,37 @@
 uid := `id -u`
 shell := `grep :$(id -u): /etc/passwd | cut -d: -f7`
 
-# Boot into this device's BIOS/UEFI screen
-bios:
+# Boot into this device's BIOS/UEFI screen after confirmation. Options: now (skip the confirmation)
+bios ACTION="":
     #!/usr/bin/bash
-    if [ -d /sys/firmware/efi ]; then
-      systemctl reboot --firmware-setup
-    else
-      echo "Rebooting to legacy BIOS from OS is not supported."
+    source /usr/lib/ujust/ujust.sh
+    OPTION="{{ ACTION }}"
+    if [[ "$OPTION" == "help" ]]; then
+      echo "Usage: ujust bios <option>"
+      echo "  Without an option, asks for confirmation before rebooting"
+      echo "  Use 'now' to reboot into the UEFI firmware settings without asking"
+      exit 0
+    elif [[ -n "$OPTION" && "$OPTION" != "now" ]]; then
+      echo "Unknown option: $OPTION (see 'ujust bios help')"
+      exit 1
     fi
+    if [[ ! -d /sys/firmware/efi ]]; then
+      echo "Rebooting to legacy BIOS from OS is not supported."
+      exit 1
+    fi
+    if [[ "$OPTION" != "now" ]]; then
+      if [[ ! -t 0 ]]; then
+        echo "No terminal to confirm the reboot. Run 'ujust bios now' to reboot without asking."
+        exit 1
+      fi
+      echo "${bold}This reboots into the UEFI firmware settings right away.${normal}"
+      echo "Unsaved work in open applications will be lost."
+      if ! ugum confirm --default=false "Reboot to UEFI firmware settings now?"; then
+        echo "Reboot cancelled."
+        exit 0
+      fi
+    fi
+    systemctl reboot --firmware-setup
 
 # Show BIOS info
 bios-info:
