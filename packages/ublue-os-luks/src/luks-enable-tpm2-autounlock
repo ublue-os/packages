@@ -21,31 +21,51 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
 fi
 
 ## Inspect Kernel Cmdline for rd.luks.uuid
-RD_LUKS_UUID="$(xargs -n1 -a /proc/cmdline | grep rd.luks.uuid | cut -d = -f 2)"
+# There is one entry per encrypted disk, so a filesystem spanning disks has several
+mapfile -t RD_LUKS_UUIDS < <(xargs -n1 -a /proc/cmdline | sed -n 's/^rd\.luks\.uuid=//p' | sort -u)
 
 # Check to make sure cmdline rd.luks.uuid exists
-if [[ -z ${RD_LUKS_UUID:-} ]]; then
+if [[ ${#RD_LUKS_UUIDS[@]} -eq 0 ]]; then
   printf "LUKS device not defined on Kernel Commandline.\n"
   printf "This is not supported by this script.\n"
   printf "Exiting...\n"
   exit 1
 fi
 
-# Check to make sure that the specified cmdline uuid exists.
-if ! grep -q "${RD_LUKS_UUID}" <<< "$(lsblk)" ; then
-  printf "LUKS device not listed in block devices.\n"
-  printf "Exiting...\n"
-  exit 1
-fi
-
-# Cut off the luks-
+# Check every device before changing any of them
 LUKS_PREFIX="luks-"
-if grep -q ^${LUKS_PREFIX} <<< "${RD_LUKS_UUID}"; then
-  DISK_UUID=${RD_LUKS_UUID#"$LUKS_PREFIX"}
-else
-  echo "LUKS UUID format mismatch."
-  echo "Exiting..."
-  exit 1
+CRYPT_DISKS=()
+for RD_LUKS_UUID in "${RD_LUKS_UUIDS[@]}"; do
+  if [[ "$RD_LUKS_UUID" != "$LUKS_PREFIX"* ]]; then
+    echo "LUKS UUID format mismatch: $RD_LUKS_UUID"
+    echo "Exiting..."
+    exit 1
+  fi
+
+  # Specify Crypt Disk by-uuid
+  CRYPT_DISK="/dev/disk/by-uuid/${RD_LUKS_UUID#"$LUKS_PREFIX"}"
+
+  # Check that it is unlocked, and that the crypt disk exists
+  if ! grep -qF "$RD_LUKS_UUID" <<< "$(lsblk)" || [[ ! -L "$CRYPT_DISK" ]]; then
+    printf "LUKS device not listed in block devices: %s\n" "$RD_LUKS_UUID"
+    printf "Exiting...\n"
+    exit 1
+  fi
+  CRYPT_DISKS+=("$CRYPT_DISK")
+done
+
+if [[ ${#CRYPT_DISKS[@]} -gt 1 ]]; then
+  echo "Found ${#CRYPT_DISKS[@]} encrypted disks that are unlocked at boot:"
+  for CRYPT_DISK in "${CRYPT_DISKS[@]}"; do
+    echo "  $(readlink -f "$CRYPT_DISK") ($CRYPT_DISK)"
+  done
+  echo "This is expected if your installation spans several disks."
+  read -p "Enable TPM2 auto-unlock on all of them? (y/N): " -n 1 -r
+  echo
+  if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+    echo "No changes made. Exiting..."
+    exit 1
+  fi
 fi
 
 SET_PIN_ARG=""
@@ -53,37 +73,38 @@ read -p "Would you like to set a PIN? (y/N): " -n 1 -r
 echo
 if [[ $REPLY =~ ^[Yy]$ ]]; then
   SET_PIN_ARG=" --tpm2-with-pin=yes "
-fi
-
-# Specify Crypt Disk by-uuid
-CRYPT_DISK="/dev/disk/by-uuid/$DISK_UUID"
-
-# Check to make sure crypt disk exists
-if [[ ! -L "$CRYPT_DISK" ]]; then
-  printf "LUKS device not listed in block devices.\n"
-  printf "Exiting...\n"
-  exit 1
-fi
-
-if cryptsetup luksDump "$CRYPT_DISK" | grep systemd-tpm2 > /dev/null; then
-  KEYSLOT=$(cryptsetup luksDump "$CRYPT_DISK" | sed -n '/systemd-tpm2$/,/Keyslot:/p' | grep Keyslot|awk '{print $2}')
-  echo "TPM2 already present in LUKS keyslot $KEYSLOT of $CRYPT_DISK."
-  read -p "Wipe it and re-enroll? (y/N): " -n 1 -r
-  echo
-  if [[ $REPLY =~ ^[Yy]$ ]]; then
-    systemd-cryptenroll --wipe-slot=tpm2 "$CRYPT_DISK"
-  else
-    echo
-    echo "Either clear the existing TPM2 keyslot before retrying, else choose 'y' next time."
-    echo "Exiting..."
-    [[ "$0" = "${BASH_SOURCE[0]}" ]] && exit 1 || return 1
+  if [[ ${#CRYPT_DISKS[@]} -gt 1 ]]; then
+    echo "Use the same PIN for every disk, so that you are only asked for it once at boot."
   fi
 fi
 
-## Run crypt enroll
-echo "Enrolling TPM2 unlock requires your existing LUKS2 unlock password"
-systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7+14 $SET_PIN_ARG "$CRYPT_DISK"
+ENROLLED=0
+for CRYPT_DISK in "${CRYPT_DISKS[@]}"; do
+  if cryptsetup luksDump "$CRYPT_DISK" | grep systemd-tpm2 > /dev/null; then
+    KEYSLOT=$(cryptsetup luksDump "$CRYPT_DISK" | sed -n '/systemd-tpm2$/,/Keyslot:/p' | grep Keyslot|awk '{print $2}')
+    echo "TPM2 already present in LUKS keyslot $KEYSLOT of $CRYPT_DISK."
+    read -p "Wipe it and re-enroll? (y/N): " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+      systemd-cryptenroll --wipe-slot=tpm2 "$CRYPT_DISK"
+    else
+      echo "Leaving $CRYPT_DISK unchanged."
+      continue
+    fi
+  fi
 
+  ## Run crypt enroll
+  echo "Enrolling TPM2 unlock on $CRYPT_DISK requires its existing LUKS2 unlock password"
+  systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7+14 $SET_PIN_ARG "$CRYPT_DISK"
+  ENROLLED=$((ENROLLED + 1))
+done
+
+if [[ $ENROLLED -eq 0 ]]; then
+  echo
+  echo "Either clear the existing TPM2 keyslot before retrying, else choose 'y' next time."
+  echo "Exiting..."
+  exit 1
+fi
 
 if lsinitrd 2>&1 | grep -q tpm2-tss > /dev/null; then
   ## add tpm2-tss to initramfs
