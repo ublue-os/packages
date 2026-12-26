@@ -65,8 +65,25 @@ if [[ ! -L "$CRYPT_DISK" ]]; then
   exit 1
 fi
 
-if cryptsetup luksDump "$CRYPT_DISK" | grep systemd-tpm2 > /dev/null; then
-  KEYSLOT=$(cryptsetup luksDump "$CRYPT_DISK" | sed -n '/systemd-tpm2$/,/Keyslot:/p' | grep Keyslot|awk '{print $2}')
+LUKS_JSON=$(cryptsetup luksDump --dump-json-metadata "$CRYPT_DISK")
+TPM_TOKEN_IDS=$(jq -r '
+  (.tokens // {})
+  | to_entries[]
+  | select(.value.type == "systemd-tpm2")
+  | .key
+' <<< "$LUKS_JSON")
+
+if [[ -n "$TPM_TOKEN_IDS" ]]; then
+  KEYSLOT=$(jq -r '
+    (.tokens // {})
+    | to_entries[]
+    | select(.value.type == "systemd-tpm2")
+    | .value.keyslots[]?
+  ' <<< "$LUKS_JSON")
+  if [[ -z "$KEYSLOT" ]]; then
+    echo "systemd-tpm2 token found without an associated keyslot." >&2
+    exit 1
+  fi
   echo "TPM2 already present in LUKS keyslot $KEYSLOT of $CRYPT_DISK."
   read -p "Wipe it and re-enroll? (y/N): " -n 1 -r
   echo
