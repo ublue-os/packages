@@ -14,42 +14,38 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
 fi
 
 ## Inspect Kernel Cmdline for rd.luks.uuid
-RD_LUKS_UUID="$(xargs -n1 -a /proc/cmdline | grep rd.luks.uuid | cut -d = -f 2)"
+# There is one entry per encrypted disk, so a filesystem spanning disks has several
+mapfile -t RD_LUKS_UUIDS < <(xargs -n1 -a /proc/cmdline | sed -n 's/^rd\.luks\.uuid=//p' | sort -u)
 
 # Check to make sure cmdline rd.luks.uuid exists
-if [[ -z ${RD_LUKS_UUID:-} ]]; then
+if [[ ${#RD_LUKS_UUIDS[@]} -eq 0 ]]; then
   printf "LUKS device not defined on Kernel Commandline.\n"
   printf "This is not supported by this script.\n"
   printf "Exiting...\n"
   exit 1
 fi
 
-# Check to make sure that the specified cmdline uuid exists.
-if ! grep -q "${RD_LUKS_UUID}" <<< "$(lsblk)" ; then
-  printf "LUKS device not listed in block devices.\n"
-  printf "Exiting...\n"
-  exit 1
-fi
-
-# Cut off the luks-
+# Check every device before changing any of them
 LUKS_PREFIX="luks-"
-if grep -q ^${LUKS_PREFIX} <<< "${RD_LUKS_UUID}"; then
-  DISK_UUID=${RD_LUKS_UUID#"$LUKS_PREFIX"}
-else
-  echo "LUKS UUID format mismatch."
-  echo "Exiting..."
-  exit 1
-fi
+CRYPT_DISKS=()
+for RD_LUKS_UUID in "${RD_LUKS_UUIDS[@]}"; do
+  if [[ "$RD_LUKS_UUID" != "$LUKS_PREFIX"* ]]; then
+    echo "LUKS UUID format mismatch: $RD_LUKS_UUID"
+    echo "Exiting..."
+    exit 1
+  fi
 
-# Specify Crypt Disk by-uuid
-CRYPT_DISK="/dev/disk/by-uuid/$DISK_UUID"
+  # Specify Crypt Disk by-uuid
+  CRYPT_DISK="/dev/disk/by-uuid/${RD_LUKS_UUID#"$LUKS_PREFIX"}"
 
-# Check to make sure crypt disk exists
-if [[ ! -L "$CRYPT_DISK" ]]; then
-  printf "LUKS device not listed in block devices.\n"
-  printf "Exiting...\n"
-  exit 1
-fi
+  # Check that it is unlocked, and that the crypt disk exists
+  if ! grep -qF "$RD_LUKS_UUID" <<< "$(lsblk)" || [[ ! -L "$CRYPT_DISK" ]]; then
+    printf "LUKS device not listed in block devices: %s\n" "$RD_LUKS_UUID"
+    printf "Exiting...\n"
+    exit 1
+  fi
+  CRYPT_DISKS+=("$CRYPT_DISK")
+done
 
 ## Restore the crypttab
 cp -a /etc/crypttab /etc/crypttab.working-before-disable-tpm2
@@ -59,12 +55,14 @@ if [ -f /etc/crypttab.known-good ]; then
 fi
 
 ## Wipe luks slot
-if cryptsetup luksDump "$CRYPT_DISK" | grep systemd-tpm2 > /dev/null; then
-  echo "Wiping systemd-tpm2 from LUKS on $CRYPT_DISK"
-  systemd-cryptenroll --wipe-slot=tpm2 "$CRYPT_DISK"
-else
-  echo "No systemd-tpm2 found in LUKS to wipe"
-fi
+for CRYPT_DISK in "${CRYPT_DISKS[@]}"; do
+  if cryptsetup luksDump "$CRYPT_DISK" | grep systemd-tpm2 > /dev/null; then
+    echo "Wiping systemd-tpm2 from LUKS on $CRYPT_DISK"
+    systemd-cryptenroll --wipe-slot=tpm2 "$CRYPT_DISK"
+  else
+    echo "No systemd-tpm2 found in LUKS to wipe on $CRYPT_DISK"
+  fi
+done
 
 ## Disable initramfs
 if rpm-ostree initramfs | grep tpm2 > /dev/null; then
